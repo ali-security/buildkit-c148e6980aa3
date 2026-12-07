@@ -187,6 +187,48 @@ func TestHTTPDefaultName(t *testing.T) {
 	ref = nil
 }
 
+func TestHTTPFilenameTraversal(t *testing.T) {
+	t.Parallel()
+	ctx := context.TODO()
+
+	hs, err := newHTTPSource(t)
+	require.NoError(t, err)
+
+	resp := httpserver.Response{
+		Etag:    identity.NewID(),
+		Content: []byte("content1"),
+	}
+	server := httpserver.NewTestServer(map[string]httpserver.Response{
+		"/foo": resp,
+	})
+	defer server.Close()
+
+	for _, tc := range []struct {
+		filename string
+		expected string
+	}{
+		{filename: "../../../escape", expected: "escape"},
+		{filename: "/abs/escape", expected: "escape"},
+		{filename: "..", expected: "download"},
+	} {
+		id := &HTTPIdentifier{URL: server.URL + "/foo", Filename: tc.filename}
+
+		h, err := hs.Resolve(ctx, id, nil, nil)
+		require.NoError(t, err)
+
+		_, _, _, _, err = h.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+
+		ref, err := h.Snapshot(ctx, nil)
+		require.NoError(t, err, "filename %q", tc.filename)
+
+		dt, err := readFile(ctx, ref, tc.expected)
+		ref.Release(context.TODO())
+		require.NoError(t, err, "filename %q", tc.filename)
+		require.Equal(t, []byte("content1"), dt)
+	}
+}
+
 func TestHTTPInvalidURL(t *testing.T) {
 	t.Parallel()
 	ctx := context.TODO()
