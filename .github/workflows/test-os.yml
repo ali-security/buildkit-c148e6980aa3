@@ -5,26 +5,78 @@ concurrency:
   cancel-in-progress: true
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: "Space-separated Go test names to run instead of the full suite"
+        required: false
+        default: ""
 
 env:
   GO_VERSION: "1.21"
   DESTDIR: "./bin"
 
 jobs:
+  module-zip:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: src
+      -
+        name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: false
+      -
+        name: Create module zip
+        run: |
+          mkdir -p "${RUNNER_TEMP}/modzip" "${RUNNER_TEMP}/out"
+          cd "${RUNNER_TEMP}/modzip"
+          cat > main.go <<'GOEOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          GOEOF
+          go mod init example.com/modzip
+          go get golang.org/x/mod@v0.17.0
+          go run . github.com/moby/buildkit v0.14.1 "${GITHUB_WORKSPACE}/src" "${RUNNER_TEMP}/out/v0.14.1.zip"
+          unzip -l "${RUNNER_TEMP}/out/v0.14.1.zip" | tail -1
+      -
+        name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/out/v0.14.1.zip
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -43,16 +95,18 @@ jobs:
       -
         name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          # docker/bake-action@v4 refuses buildx >= 0.20.0
+          version: v0.19.3
       -
         name: Build
         uses: docker/bake-action@v4
         with:
           provenance: false
           targets: binaries-for-test
+          # type=gha cache lines dropped: the pinned buildx's GHA cache client gets HTTP 400 from the retired v1 cache API
           set: |
             *.platform=${{ matrix.platform }}
-            *.cache-from=type=gha,scope=binaries-for-test-${{ env.PLATFORM_PAIR }}
-            *.cache-to=type=gha,scope=binaries-for-test-${{ env.PLATFORM_PAIR }}
       -
         name: List artifacts
         run: |
@@ -68,6 +122,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: windows-2022
+    timeout-minutes: 45
     needs:
       - build
     env:
@@ -97,6 +152,10 @@ jobs:
           testFlags="${{ env.TESTFLAGS }}"
           if [ -n "${{ matrix.worker }}" ]; then
             testFlags="${testFlags} --run=//worker=${{ matrix.worker }}$"
+          fi
+          testFilter="${{ inputs.test-filter }}"
+          if [ -n "${testFilter}" ]; then
+            testFlags="${testFlags} -run=^(${testFilter// /|})$"
           fi
           echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
         shell: bash
@@ -139,15 +198,47 @@ jobs:
               "-covermode" "atomic" ${{ env.TESTFLAGS }}
         shell: bash
       -
-        name: Send to Codecov
+        name: Test summary
         if: always()
-        uses: codecov/codecov-action@v4
-        with:
-          directory: ./bin/testreports
-          env_vars: RUNNER_OS
-          flags: unit
-          disable_file_fixes: false
-          token: ${{ secrets.CODECOV_TOKEN }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
+        run: |
+          PY="$(command -v python3 || command -v python)"
+          "$PY" - "./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" <<'PYEOF'
+          import json, re, sys, collections
+          out = collections.defaultdict(list)
+          res = {}
+          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+              try:
+                  ev = json.loads(line)
+              except ValueError:
+                  continue
+              t = ev.get("Test")
+              if not t:
+                  continue
+              key = (ev.get("Package", ""), t)
+              a = ev.get("Action")
+              if a == "output":
+                  out[key].append(ev.get("Output", ""))
+              elif a in ("pass", "fail", "skip"):
+                  res[key] = a
+          counts = collections.Counter(res.values())
+          reasons = collections.defaultdict(list)
+          for key, a in sorted(res.items()):
+              if a != "skip":
+                  continue
+              reason = "no reason printed"
+              for o in reversed(out[key]):
+                  o = o.strip()
+                  if o and not o.startswith(("--- SKIP", "=== ")):
+                      reason = re.sub(r"^\S+\.go:\d+: ", "", o)
+                      break
+              reasons[reason].append(key[1])
+          print("SKIPPED TESTS BY REASON:")
+          for r, names in sorted(reasons.items(), key=lambda x: -len(x[1])):
+              shown = ", ".join(names[:30]) + (" ... +%d more" % (len(names) - 30) if len(names) > 30 else "")
+              print("  SKIP (%d) reason=%r: %s" % (len(names), r[:160], shown))
+          print("TEST SUMMARY: %d passed, %d failed, %d skipped (tests + subtests)" % (counts["pass"], counts["fail"], counts["skip"]))
+          PYEOF
+        shell: bash
       -
         name: Generate annotations
         if: always()
@@ -167,12 +258,116 @@ jobs:
         if: failure()
         uses: crazy-max/ghaction-dump-context@v2
 
+  test-macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      TESTFLAGS: "-v --parallel=6 --timeout=30m"
+      GOTESTSUM_FORMAT: "standard-verbose"
+      GOTESTSUM_VERSION: "v1.9.0"
+      TEST_REPORT_NAME: "test-macos-unit"
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v4
+      -
+        name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          # Go 1.21/1.22 binaries lack LC_UUID, which the macOS 26 dyld refuses to load
+          go-version: "1.24"
+          cache: false
+      -
+        name: Install gotestsum
+        run: |
+          go install "gotest.tools/gotestsum@${GOTESTSUM_VERSION}"
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
+      -
+        name: Test
+        env:
+          TMPDIR: ${{ runner.temp }}
+          SKIP_INTEGRATION_TESTS: 1
+        run: |
+          testFlags="${TESTFLAGS}"
+          testFilter="${{ inputs.test-filter }}"
+          if [ -n "${testFilter}" ]; then
+            testFlags="${testFlags} -run=^(${testFilter// /|})$"
+          fi
+          mkdir -p ./bin/testreports
+          # buildkit is Linux/Windows/FreeBSD software: many packages (cache, snapshot,
+          # solver/llbsolver, executor, source/git, ...) do not compile for darwin.
+          # Compile every test binary once and test the packages that build on darwin.
+          go test -mod=vendor -count=1 -run '^$' ./... > ./bin/testreports/darwin-compile.txt 2>&1 \
+            || echo "compile pass: some packages do not build for darwin (listed in the test summary)"
+          pkgs="$(awk '$1=="ok"{print $2}' ./bin/testreports/darwin-compile.txt | tr '\n' ' ')"
+          awk '$1=="FAIL" && /\[(setup|build) failed\]/{print $2}' ./bin/testreports/darwin-compile.txt > ./bin/testreports/darwin-excluded.txt
+          gotestsum \
+            --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
+            --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
+            --packages="${pkgs}" \
+            -- \
+              "-mod=vendor" ${testFlags}
+        shell: bash
+      -
+        name: Test summary
+        if: always()
+        run: |
+          PY="$(command -v python3 || command -v python)"
+          "$PY" - "./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" <<'PYEOF'
+          import json, re, sys, collections
+          out = collections.defaultdict(list)
+          res = {}
+          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+              try:
+                  ev = json.loads(line)
+              except ValueError:
+                  continue
+              t = ev.get("Test")
+              if not t:
+                  continue
+              key = (ev.get("Package", ""), t)
+              a = ev.get("Action")
+              if a == "output":
+                  out[key].append(ev.get("Output", ""))
+              elif a in ("pass", "fail", "skip"):
+                  res[key] = a
+          counts = collections.Counter(res.values())
+          reasons = collections.defaultdict(list)
+          for key, a in sorted(res.items()):
+              if a != "skip":
+                  continue
+              reason = "no reason printed"
+              for o in reversed(out[key]):
+                  o = o.strip()
+                  if o and not o.startswith(("--- SKIP", "=== ")):
+                      reason = re.sub(r"^\S+\.go:\d+: ", "", o)
+                      break
+              reasons[reason].append(key[1])
+          print("SKIPPED TESTS BY REASON:")
+          for r, names in sorted(reasons.items(), key=lambda x: -len(x[1])):
+              shown = ", ".join(names[:30]) + (" ... +%d more" % (len(names) - 30) if len(names) > 30 else "")
+              print("  SKIP (%d) reason=%r: %s" % (len(names), r[:160], shown))
+          print("TEST SUMMARY: %d passed, %d failed, %d skipped (tests + subtests)" % (counts["pass"], counts["fail"], counts["skip"]))
+          PYEOF
+          echo "PACKAGES NOT TESTED ON DARWIN (do not compile for darwin; covered by the windows leg / upstream Linux CI): $(wc -l < ./bin/testreports/darwin-excluded.txt | tr -d ' ') packages: $(tr '\n' ' ' < ./bin/testreports/darwin-excluded.txt)"
+        shell: bash
+      -
+        name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ env.TEST_REPORT_NAME }}
+          path: ./bin/testreports
+          retention-days: 1
+
+  # FreeBSD 13 is EOL and VirtualBox/Vagrant on macOS runners can no longer provision it
+  # (`pkg install` fails), so this leg uses upstream's later vmactions/freebsd-vm + FreeBSD 14.3 job.
   test-freebsd-amd64:
-    runs-on: macos-13
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     needs:
       - build
     env:
-      VAGRANT_VAGRANTFILE: hack/Vagrantfile.freebsd13
       GOOS: freebsd
     steps:
       -
@@ -185,49 +380,75 @@ jobs:
           name: buildkit-freebsd-amd64
           path: ${{ env.DESTDIR }}
       -
-        name: Cache Vagrant boxes
-        uses: actions/cache@v4
+        name: Set up FreeBSD
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
-          path: ~/.vagrant.d/boxes
-          key: ${{ runner.os }}-vagrant-${{ hashFiles('hack/Vagrantfile.freebsd13') }}
-          restore-keys: |
-            ${{ runner.os }}-vagrant-
+          release: "14.3"
+          prepare: |
+            set -eux
+            freebsd-version -kru
+            kldstat -m nullfs >/dev/null 2>&1 || kldload nullfs
+            pkg bootstrap -y
+            pkg install -y git
+            # TODO: Pin runj until https://github.com/samuelkarp/runj/issues/72 is fixed.
+            fetch -o /tmp/runj.pkg https://pkg.FreeBSD.org/FreeBSD:14:amd64/release_5/All/runj-0.2.0_9.pkg
+            test "$(sha256 -q /tmp/runj.pkg)" = c653f741c87e0764e1ede0e3bc711c412f727aa42ab0a205ba189589e40349bc
+            pkg -o ASSUME_ALWAYS_YES=yes add /tmp/runj.pkg
       -
-        name: Install vagrant and VirtualBox
+        name: Start daemons
+        shell: freebsd {0}
         run: |
-          set -x
-          brew tap hashicorp/tap
-          brew install hashicorp/tap/hashicorp-vagrant
-          brew install --cask virtualbox
-      -
-        name: Check versions
-        run: |
-          set -x
-          vagrant --version
-          VBoxManage -v
-      -
-        name: Set up vagrant
-        run: |
-          vagrant up --no-tty
+          set -eux
+          # buildkit 0.14 / containerd 1.7 default to /run/{buildkit,containerd} sockets on FreeBSD
+          mkdir -p /run/buildkit
+          install -m 755 bin/buildkitd /usr/local/bin/buildkitd
+          install -m 755 bin/buildctl /usr/local/bin/buildctl
+          install -m 755 bin/containerd /bin/containerd
+          buildkitd --version
+          containerd --version
+          daemon -f -o /var/log/containerd.log containerd --log-level debug
+          attempt=0
+          until [ -S /run/containerd/containerd.sock ]; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 30 ]; then
+              echo "Timed out waiting for containerd" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          daemon -f -o /var/log/buildkitd.log /usr/local/bin/buildkitd --debug --debugaddr 127.0.0.1:6060
+          attempt=0
+          until buildctl debug workers; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 30 ]; then
+              echo "Timed out waiting for BuildKit" >&2
+              exit 1
+            fi
+            sleep 1
+          done
       -
         name: Smoke test
-        uses: nick-fields/retry@7152eba30c6575329ac0576536151aca5a72780e  # v3.0.0
-        with:
-          timeout_minutes: 20
-          max_attempts: 5
-          command: |
-            vagrant up --provision-with=test-smoke
+        timeout-minutes: 1
+        run: |
+          freebsd /dev/stdin <<'EOF'
+          set -eux
+          mkdir -p .tmp/freebsd-smoke
+          cd .tmp/freebsd-smoke
+          cat > Dockerfile <<'DOCKERFILE'
+          FROM dougrabson/freebsd-minimal:13
+          RUN echo "Hello, buildkit!"
+          DOCKERFILE
+          buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=.
+          EOF
       -
         name: BuildKit logs
         if: always()
+        shell: freebsd {0}
         run: |
-          vagrant ssh -- "sudo cat /vagrant/.tmp/logs/buildkitd"
+          cat /var/log/buildkitd.log
       -
         name: Containerd logs
         if: always()
+        shell: freebsd {0}
         run: |
-          vagrant ssh -- "sudo cat /vagrant/.tmp/logs/containerd"
-      -
-        name: Dump context
-        if: failure()
-        uses: crazy-max/ghaction-dump-context@v2
+          cat /var/log/containerd.log
